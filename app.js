@@ -4,8 +4,8 @@
    and the asset audit (game/assets.json) are built on the PC and only read here. */
 'use strict';
 (() => {
-const VERSION = '1.0.0';
-const REC_PATH = 'app/records.json', SNAP_PATH = 'game/snapshot.json', ASSET_PATH = 'game/assets.json';
+const VERSION = '1.1.0';
+const REC_PATH = 'app/records.json', SNAP_PATH = 'game/snapshot.json', ASSET_PATH = 'game/assets.json', ART_PATH = 'game/art.json';
 const STATUSES = ['inbox', 'idea', 'ready', 'implemented', 'verified', 'archived'];
 const ST_LABEL = {inbox: 'Inbox', idea: 'Idea', ready: 'Ready', implemented: 'Implemented', verified: 'Verified', archived: 'Archived'};
 const ST_TAG = {inbox: '', idea: 'blue', ready: 'gold', implemented: 'pos', verified: 'pos', archived: ''};
@@ -53,8 +53,8 @@ const store = (() => {
 })();
 
 let installEvt = null, updateReady = false, waitingSW = null;
-const S = {records: {}, snapshot: null, assets: null, cfg: {owner: '', repo: '', branch: 'main', token: ''}, sync: {dirty: false, lastSync: 0, error: '', snapSha: '', assetSha: '', busy: false}};
-const ui = {tab: 'inbox', rec: null, db: null, dbKind: 'outfits', dbQ: '', qStatus: 'idea', qKind: 'all', designSeg: 'encounter', dataSeg: 'db', showOk: false, last: null, sheet: null, confirm: null};
+const S = {records: {}, snapshot: null, assets: null, art: null, artidx: {}, cfg: {owner: '', repo: '', branch: 'main', token: ''}, sync: {dirty: false, lastSync: 0, error: '', snapSha: '', assetSha: '', artSha: '', busy: false}};
+const ui = {tab: 'today', rec: null, db: null, dbKind: 'outfits', dbQ: '', qStatus: 'idea', qKind: 'all', designSeg: 'encounter', dataSeg: 'db', showOk: false, last: null, sheet: null, confirm: null};
 const persist = k => store.set(k, k === 'ui' ? {tab: ui.tab, dbKind: ui.dbKind, qStatus: ui.qStatus, qKind: ui.qKind, designSeg: ui.designSeg, dataSeg: ui.dataSeg, last: ui.last, rec: ui.rec} : S[k]);
 
 // ---------- game data helpers ----------
@@ -101,6 +101,38 @@ function dbSub(k, it) {
   return (it.description || '').replace(/\s+/g, ' ') || (it.params || []).map((v, i) => v ? PARAMS[i] + ' ' + (v > 0 ? '+' : '') + v : '').filter(Boolean).join(' · ');
 }
 const partyNames = () => items('actors').map(a => a.name.trim()).filter((n, i, a) => n && a.indexOf(n) === i);
+
+// ---------- game art (small WebP copies kept in IndexedDB) ----------
+const artUrls = {};
+const art = f => (f && artUrls[f]) || '';
+const artOf = (group, id) => art(S.art && S.art[group] && S.art[group][String(id)]);
+async function loadArt() {
+  await Promise.all(Object.keys(S.artidx || {}).map(async f => { if (artUrls[f]) return; const v = await store.get('art:' + f); if (v && v.blob) artUrls[f] = URL.createObjectURL(v.blob); }));
+}
+function actorByName(name) { name = String(name || '').trim().toLowerCase(); return items('actors').find(a => a.name.trim().toLowerCase() === name && artOf('actors', a.id)) || items('actors').find(a => a.name.trim().toLowerCase() === name); }
+function ownerOf(it) {
+  const m = /<TLR Costume Actor:\s*(\d+)>/.exec(it.note || ''); if (m) return byId('actors', m[1]);
+  const first = String(it.note || '').split('\n')[0].replace(/[^A-Za-z ]/g, '').trim().toLowerCase();
+  return first ? items('actors').find(a => { const n = a.name.trim().toLowerCase(); return n && (n === first || n.startsWith(first)); }) : null;
+}
+function itemArt(k, it) {
+  if (!it) return '';
+  if (k === 'actors') return artOf('actors', it.id);
+  if (k === 'enemies') return artOf('enemies', it.id);
+  if (k === 'troops') return artOf('enemies', (it.members || [])[0]);
+  if (k === 'outfits' || k === 'underwear') { const o = ownerOf(it); return artOf('outfits', it.id) || (o ? artOf('actors', o.id) : ''); }
+  return '';
+}
+function recArt(r) {
+  const d = r.data || {};
+  if (r.kind === 'encounter' && (d.enemies || [])[0]) return artOf('enemies', d.enemies[0].id);
+  if (r.kind === 'change') return itemArt(d.table, byId(d.table, d.itemId));
+  const who = r.kind === 'draft' ? (d.characters || [])[0] : r.kind === 'asset' ? d.character : null;
+  if (who) { const a = actorByName(who); if (a) return artOf('actors', a.id); }
+  for (const l of r.links || []) { if (l.t !== 'rec') { const u = itemArt(l.t, byId(l.t, l.id)); if (u) return u; } }
+  return '';
+}
+const thumb = (u, k) => u ? '<img class="thumb' + (k === 'enemies' || k === 'troops' || k === 'encounter' ? ' contain' : '') + '" src="' + esc(u) + '" alt="">' : '';
 
 // ---------- records ----------
 const live = () => Object.values(S.records).filter(r => !r.deleted);
@@ -151,6 +183,20 @@ async function listGame() {
   if (!r.ok) throw httpError(r);
   const m = {}; (await r.json()).forEach(f => { m[f.path] = f.sha; }); return m;
 }
+const artFiles = () => { const a = S.art || {}, out = a.hero ? [a.hero] : []; ['actors', 'enemies', 'outfits'].forEach(g => Object.values(a[g] || {}).forEach(f => out.push(f))); return [...new Set(out)]; };
+async function syncArt() {
+  if (!window.indexedDB) return;
+  const r = await gh('/contents/game/art' + ref());
+  if (!r.ok) return;
+  const remote = {}; (await r.json()).forEach(f => { remote[f.path] = f.sha; });
+  const want = artFiles().filter(f => remote[f] && remote[f] !== S.artidx[f]);
+  let i = 0;
+  const worker = async () => { while (i < want.length) { const f = want[i++]; const rr = await gh('/contents/' + f + ref(), {headers: {'Accept': 'application/vnd.github.raw'}}); if (!rr.ok) continue;
+    const blob = new Blob([await rr.arrayBuffer()], {type: 'image/webp'}); await store.set('art:' + f, {sha: remote[f], blob}); S.artidx[f] = remote[f]; if (artUrls[f]) URL.revokeObjectURL(artUrls[f]); artUrls[f] = URL.createObjectURL(blob); } };
+  await Promise.all([worker(), worker(), worker(), worker()]);
+  Object.keys(S.artidx).forEach(f => { if (!remote[f]) delete S.artidx[f]; });
+  persist('artidx');
+}
 let syncT = null;
 function syncSoon() { clearTimeout(syncT); syncT = setTimeout(() => syncNow(false), 6000); }
 async function syncNow(manual) {
@@ -175,6 +221,9 @@ async function syncNow(manual) {
     const shas = await listGame();
     if (shas[SNAP_PATH] && shas[SNAP_PATH] !== S.sync.snapSha) { const t = await getText(SNAP_PATH); S.snapshot = JSON.parse(t.text); S.sync.snapSha = shas[SNAP_PATH]; persist('snapshot'); }
     if (shas[ASSET_PATH] && shas[ASSET_PATH] !== S.sync.assetSha) { const t = await getText(ASSET_PATH); S.assets = JSON.parse(t.text); S.sync.assetSha = shas[ASSET_PATH]; persist('assets'); }
+    let artChanged = false;
+    if (shas[ART_PATH] && shas[ART_PATH] !== S.sync.artSha) { const t = await getText(ART_PATH); S.art = JSON.parse(t.text); S.sync.artSha = shas[ART_PATH]; persist('art'); artChanged = true; }
+    if (S.art && (artChanged || artFiles().some(f => !S.artidx[f]))) await syncArt();
     S.sync.dirty = false; S.sync.error = ''; S.sync.lastSync = Date.now();
     persist('records');
   } catch (e) {
@@ -208,13 +257,13 @@ function render(force) {
   pendingRender = false;
   document.querySelectorAll('nav button').forEach(b => b.setAttribute('aria-current', b.dataset.tab === ui.tab ? 'page' : 'false'));
   const inboxN = live().filter(r => r.status === 'inbox').length;
-  const nb = document.querySelector('nav button[data-tab=inbox]'); let badge = nb.querySelector('.badge');
+  const nb = document.querySelector('nav button[data-tab=queue]'); let badge = nb.querySelector('.badge');
   if (inboxN) { if (!badge) { badge = document.createElement('span'); badge.className = 'badge'; nb.appendChild(badge); } badge.textContent = inboxN; } else if (badge) badge.remove();
   const r = ui.rec && S.records[ui.rec] && !S.records[ui.rec].deleted ? S.records[ui.rec] : null;
   if (ui.rec && !r) ui.rec = null;
   let html, title;
   if (r) { html = viewRecord(r); title = KIND_LABEL[r.kind]; }
-  else if (ui.tab === 'inbox') { html = viewInbox(); title = 'Inbox'; }
+  else if (ui.tab === 'today') { html = viewToday(); title = 'Design Companion'; }
   else if (ui.tab === 'queue') { html = viewQueue(); title = 'Queue'; }
   else if (ui.tab === 'design') { html = viewDesign(); title = 'Design'; }
   else if (ui.tab === 'data') { html = ui.db ? viewDbItem() : ui.dataSeg === 'assets' ? viewAssets() : viewDb(); title = 'Game data'; }
@@ -229,26 +278,46 @@ const seg = (items2, cur, attr) => '<div class="seg" role="group">' + items2.map
 function recRow(r) {
   const sub = r.kind === 'encounter' ? [r.data.area, r.data.stage, (r.data.enemies || []).map(e => nameOf('enemies', e.id) + (e.n > 1 ? ' ×' + e.n : '')).join(', ')].filter(Boolean).join(' · ')
     : r.kind === 'draft' ? r.data.type + ' · ' + words(r.body) + ' words' : r.kind === 'change' ? dbLabel(r.data.table) + ' #' + r.data.itemId + ' · ' + Object.keys(r.data.changes || {}).join(', ') : (r.tags || []).join(', ');
-  return '<button class="row" type="button" data-open="' + esc(r.id) + '"><span class="main"><b>' + esc(recTitle(r)) + '</b><span class="sub">' + esc(KIND_LABEL[r.kind]) + (sub ? ' · ' + esc(sub) : '') + ' · ' + when(r.updatedAt) + '</span></span>' + tag(ST_LABEL[r.status] || r.status, ST_TAG[r.status]) + '</button>';
+  return '<button class="row" type="button" data-open="' + esc(r.id) + '">' + thumb(recArt(r), r.kind) + '<span class="main"><b>' + esc(recTitle(r)) + '</b><span class="sub">' + esc(KIND_LABEL[r.kind]) + (sub ? ' · ' + esc(sub) : '') + ' · ' + when(r.updatedAt) + '</span></span>' + tag(ST_LABEL[r.status] || r.status, ST_TAG[r.status]) + '</button>';
 }
 function noData() { return '<div class="empty"><b>No game data on this device yet</b>Set up sync on the Sync tab; the game data downloads with the first sync (about 330 KB).</div>'; }
 
-function viewInbox() {
-  const notes = live().filter(r => r.status === 'inbox').sort((a, b) => b.updatedAt - a.updatedAt);
+function captureBar() { return '<form id="cap-inline" class="bar" style="flex-wrap:nowrap;margin-top:12px"><input type="text" id="cap-text" placeholder="Quick note: idea, bug, balance…" aria-label="Quick note"><button class="btn primary" type="submit">Save</button></form>'; }
+function viewToday() {
+  const L = live(), n = st => L.filter(r => r.status === st).length, newest = (x, y) => y.updatedAt - x.updatedAt;
+  const done = L.filter(r => r.status === 'implemented').sort(newest), ready = L.filter(r => r.status === 'ready').sort(newest);
+  const hero = art(S.art && S.art.hero);
+  const syncLine = !configured() ? 'Sync is not set up' : S.sync.error ? 'Sync problem: see Sync' : 'Synced ' + when(S.sync.lastSync);
+  const stat = (st, label, cls) => '<button class="hstat" type="button" data-gostatus="' + st + '"><b class="' + cls + '">' + n(st) + '</b><span>' + label + '</span></button>';
+  const lastPara = t => { const p = String(t || '').trim().split(/\n\s*\n/); return p[p.length - 1].slice(0, 260); };
+  const doneCard = r => '<div class="card"><div class="bar">' + tag('Implemented', 'blue') + '<span class="small muted">' + when(r.updatedAt) + '</span></div>' +
+    '<button class="linkish" type="button" data-open="' + esc(r.id) + '">' + esc(recTitle(r)) + '</button>' +
+    (r.body ? '<p class="small muted" style="margin:4px 0 0;white-space:pre-line">' + esc(lastPara(r.body)) + '</p>' : '') +
+    '<div class="bar" style="margin-top:10px;flex-wrap:nowrap"><button class="btn primary" type="button" data-verify="' + esc(r.id) + '" style="flex:1">Looks right</button><button class="btn" type="button" data-sendback="' + esc(r.id) + '" style="flex:1">Send back</button></div></div>';
+  const cast = []; const seen = new Set();
+  items('actors').forEach(a => { const nm = a.name.trim(); if (!nm || seen.has(nm.toLowerCase())) return; seen.add(nm.toLowerCase()); cast.push(actorByName(nm)); });
+  const mentions = nm => L.filter(r => r.status !== 'archived' && r.status !== 'verified' && (
+    (r.links || []).some(l => l.t === 'actors' && String(l.n || '').trim().toLowerCase() === nm) || ((r.data || {}).party || []).some(p => p.trim().toLowerCase() === nm) ||
+    ((r.data || {}).characters || []).some(p => p.trim().toLowerCase() === nm) || String((r.data || {}).character || '').trim().toLowerCase() === nm)).length;
   const last = ui.last && S.records[ui.last] && !S.records[ui.last].deleted ? S.records[ui.last] : null;
-  return '<form id="cap-inline" class="bar" style="flex-wrap:nowrap"><input type="text" id="cap-text" placeholder="Quick note: idea, bug, balance…" aria-label="Quick note"><button class="btn primary" type="submit">Save</button></form>' +
-    (last ? '<div class="card" style="margin-top:14px"><h3>Continue where you left off</h3>' + recRow(last) + '</div>' : '') +
-    '<div class="bar spread" style="margin-top:16px"><b>' + notes.length + ' to sort</b><span class="small muted">Tap a note to tag it, link it or move it to the queue.</span></div>' +
-    '<div class="list">' + (notes.length ? notes.map(recRow).join('') : '<div class="empty"><b>Inbox zero</b>Notes you capture land here first.</div>') + '</div>';
+  return '<section class="hero">' + (hero ? '<img src="' + esc(hero) + '" alt="">' : '') +
+    '<div class="hero-txt"><span class="eyebrow">' + esc(new Date().toLocaleDateString([], {weekday: 'long', month: 'long', day: 'numeric'})) + '</span><h2>Today</h2><span class="hero-sync">' + esc(syncLine) + '</span></div>' +
+    '<div class="hero-stats">' + stat('inbox', 'Inbox', 'c-ink') + stat('ready', 'Ready', 'c-pos') + stat('implemented', 'Done', 'c-blue') + stat('idea', 'Ideas', 'c-gold') + '</div></section>' +
+    (done.length ? '<h2 class="sec-h">Back from the PC</h2>' + done.slice(0, 3).map(doneCard).join('') + (done.length > 3 ? '<button class="back" type="button" data-gostatus="implemented">See all ' + done.length + ' ›</button>' : '') : '') +
+    '<h2 class="sec-h">Ready for the PC</h2>' + (ready.length ? '<div class="list" style="margin-top:0">' + ready.slice(0, 5).map(recRow).join('') + '</div>' + (ready.length > 5 ? '<button class="back" type="button" data-gostatus="ready">See all ' + ready.length + ' ›</button>' : '') :
+      '<div class="empty" style="padding:16px"><b>Nothing waiting</b>Set a record to Ready when it should be built at the PC.</div>') +
+    (cast.length ? '<h2 class="sec-h">Characters</h2><div class="faces">' + cast.map(a => { const c = mentions(a.name.trim().toLowerCase()), u = artOf('actors', a.id);
+      return '<button class="face" type="button" data-goto="actors:' + a.id + '">' + (u ? '<img src="' + esc(u) + '" alt="">' : '<span class="noface">' + esc(a.name.trim()[0]) + '</span>') + esc(a.name.trim()) + (c ? '<span class="badge">' + c + '</span>' : '') + '</button>'; }).join('') + '</div>' : '') +
+    (last ? '<h2 class="sec-h">Continue where you left off</h2>' + recRow(last) : '');
 }
 function viewQueue() {
-  const all = live().filter(r => r.status !== 'inbox');
+  const all = live();
   const kinds = [['all', 'All'], ['note', 'Notes'], ['encounter', 'Encounters'], ['draft', 'Drafts'], ['change', 'Data changes'], ['asset', 'Assets']];
   const inKind = all.filter(r => ui.qKind === 'all' || r.kind === ui.qKind);
   const shown = inKind.filter(r => r.status === ui.qStatus).sort((a, b) => b.updatedAt - a.updatedAt);
-  return seg(['idea', 'ready', 'implemented', 'verified', 'archived'].map(s => [s, ST_LABEL[s], inKind.filter(r => r.status === s).length]), ui.qStatus, 'data-qs') +
+  return seg(['inbox', 'idea', 'ready', 'implemented', 'verified', 'archived'].map(s => [s, ST_LABEL[s], inKind.filter(r => r.status === s).length]), ui.qStatus, 'data-qs') +
     '<div style="margin-top:8px">' + seg(kinds.map(([k, l]) => [k, l]), ui.qKind, 'data-qk') + '</div>' +
-    '<p class="small muted" style="margin:10px 0 0">' + ({idea: 'Being designed.', ready: 'Decided and specified: ready to build at the PC.', implemented: 'In the game, not yet playtested.', verified: 'Checked in play.', archived: 'Dropped or replaced.'}[ui.qStatus]) + '</p>' +
+    '<p class="small muted" style="margin:10px 0 0">' + ({inbox: 'Captured, not sorted yet. Tap a note to tag it, link it or give it a status.', idea: 'Being designed.', ready: 'Decided and specified: ready to build at the PC.', implemented: 'In the game, not yet playtested.', verified: 'Checked in play.', archived: 'Dropped or replaced.'}[ui.qStatus]) + '</p>' + (ui.qStatus === 'inbox' ? captureBar() : '') +
     '<div class="list">' + (shown.length ? shown.map(recRow).join('') : '<div class="empty"><b>Nothing here</b>Pick another status or kind.</div>') + '</div>';
 }
 function viewDesign() {
@@ -268,7 +337,7 @@ function viewDb() {
     '<div class="list" id="db-list">' + dbRows(shown, changed) + '</div>';
 }
 function dbRows(shown, changed) {
-  return shown.length ? shown.slice(0, 150).map(it => '<button class="row" type="button" data-dbopen="' + it.id + '"><span class="idbox">' + it.id + '</span><span class="main"><b>' + esc(it.name) + '</b><span class="sub">' + esc(dbSub(ui.dbKind, it)) + '</span></span>' + (changed.has(it.id) ? tag('change', 'gold') : '') + '</button>').join('') : '<div class="empty"><b>Nothing matches</b>Try another word.</div>';
+  return shown.length ? shown.slice(0, 150).map(it => { const u = itemArt(ui.dbKind, it); return '<button class="row" type="button" data-dbopen="' + it.id + '">' + (u ? thumb(u, ui.dbKind) : '<span class="idbox">' + it.id + '</span>') + '<span class="main"><b>' + esc(it.name) + '</b><span class="sub">' + (u ? '#' + it.id + ' · ' : '') + esc(dbSub(ui.dbKind, it)) + '</span></span>' + (changed.has(it.id) ? tag('change', 'gold') : '') + '</button>'; }).join('') : '<div class="empty"><b>Nothing matches</b>Try another word.</div>';
 }
 function viewDbItem() {
   const k = ui.db.kind, it = byId(k, ui.db.id);
@@ -287,7 +356,7 @@ function viewDbItem() {
   if (k === 'troops') extra += '<div class="card"><h3>Members</h3><div class="wrap">' + (it.members || []).map(id => '<button class="chip" type="button" data-goto="enemies:' + id + '">' + esc(nameOf('enemies', id)) + '</button>').join('') + '</div></div>';
   const refs = live().filter(r => (r.links || []).some(l => l.t === k && Number(l.id) === it.id) || (r.kind === 'change' && r.data.table === k && r.data.itemId === it.id) || (r.kind === 'encounter' && k === 'enemies' && (r.data.enemies || []).some(e => e.id === it.id)));
   return '<button class="back" type="button" data-back>‹ ' + esc(dbLabel(k)) + '</button>' +
-    '<div class="card"><span class="small muted">' + esc(dbLabel(k)) + ' #' + it.id + '</span><h2>' + esc(it.name) + '</h2>' +
+    '<div class="card">' + (itemArt(k, it) ? '<img class="itemart' + (k === 'actors' ? ' face' : '') + '" src="' + esc(itemArt(k, it)) + '" alt="">' : '') + '<span class="small muted">' + esc(dbLabel(k)) + ' #' + it.id + '</span><h2>' + esc(it.name) + '</h2>' +
     (it.description ? '<p style="margin:6px 0 0">' + esc(it.description) + '</p>' : '') + (it.profile ? '<p style="margin:6px 0 0">' + esc(it.profile) + '</p>' : '') +
     (meta.length ? '<div class="wrap" style="margin-top:8px">' + meta.map(m => tag(m)).join('') + '</div>' : '') +
     '<div class="bar" style="margin-top:12px"><button class="btn small" type="button" data-noteon>Note about this</button>' + (EDITABLE[k] ? '<button class="btn small" type="button" data-propose>Propose a change</button>' : '') + (k === 'enemies' || k === 'troops' ? '<button class="btn small" type="button" data-encfrom>New encounter with this</button>' : '') + '</div></div>' +
@@ -420,6 +489,15 @@ function renderSheet() {
     setTimeout(() => { const t = $('#cap-body'); if (t) t.focus(); }, 50);
     return;
   }
+  if (s.type === 'sendback') {
+    if (o.querySelector('#sb-form')) return;
+    const r = S.records[s.id];
+    o.innerHTML = '<div class="sheet" data-closesheet><div role="dialog" aria-label="Send back"><div class="bar spread"><h2>Send back to the PC</h2><button class="btn small" type="button" data-closesheet>Close</button></div>' +
+      '<p class="small muted" style="margin:6px 0 0">' + esc(r ? recTitle(r) : '') + '</p><form id="sb-form"><textarea id="sb-body" rows="4" style="margin-top:10px" placeholder="What is still wrong, or what should change?"></textarea>' +
+      '<div class="bar" style="margin-top:12px"><button class="btn primary" type="submit">Send back as Ready</button></div></form></div></div>';
+    setTimeout(() => { const t = $('#sb-body'); if (t) t.focus(); }, 50);
+    return;
+  }
   if (s.type === 'picker') {
     const q = (s.q || '').toLowerCase();
     const kinds = s.mode === 'enemy' ? ['enemies'] : s.mode === 'troop' ? ['troops'] : DB_KINDS.map(d => d[0]);
@@ -452,6 +530,9 @@ view.addEventListener('click', e => {
   const t = e.target.closest('button,[data-open]'); if (!t) return;
   const d = t.dataset, r = curRec();
   if (d.open) openRec(d.open);
+  else if (d.gostatus) { ui.tab = 'queue'; ui.qStatus = d.gostatus; ui.qKind = 'all'; ui.rec = null; render(true); window.scrollTo(0, 0); }
+  else if (d.verify) { const x = S.records[d.verify]; if (x) { x.status = 'verified'; touch(x); render(true); } }
+  else if (d.sendback) { ui.sheet = {type: 'sendback', id: d.sendback}; renderSheet(); }
   else if ('back' in d) { if (ui.rec) ui.rec = null; else ui.db = null; ui.confirm = null; render(true); }
   else if (d.qs) { ui.qStatus = d.qs; render(true); }
   else if (d.qk) { ui.qKind = d.qk; render(true); }
@@ -550,6 +631,11 @@ overlay.addEventListener('click', e => {
 overlay.addEventListener('input', e => { if (e.target.id === 'pick-q') { ui.sheet.q = e.target.value; renderSheet(); } });
 overlay.addEventListener('submit', e => {
   e.preventDefault();
+  if (e.target.id === 'sb-form') {
+    const x = S.records[ui.sheet && ui.sheet.id], txt = $('#sb-body').value.trim();
+    if (x) { x.body = (x.body ? x.body.trim() + '\n\n' : '') + '[Sent back ' + new Date().toLocaleDateString() + ']' + (txt ? ' ' + txt : ''); x.status = 'ready'; touch(x); }
+    ui.sheet = null; renderSheet(); render(true); return;
+  }
   const types = [...overlay.querySelectorAll('[data-captype][aria-pressed=true]')].map(b => b.dataset.captype);
   if (captureNote($('#cap-body').value, types, ui.sheet && ui.sheet.link)) { ui.sheet = null; renderSheet(); render(); }
 });
@@ -586,13 +672,17 @@ if ('serviceWorker' in navigator && location.protocol !== 'file:') {
 
 // ---------- boot ----------
 (async () => {
-  const [records, snapshot, assets, cfg, sync, u] = await Promise.all(['records', 'snapshot', 'assets', 'cfg', 'sync', 'ui'].map(k => store.get(k)));
+  const [records, snapshot, assets, cfg, sync, u, artm, artidx] = await Promise.all(['records', 'snapshot', 'assets', 'cfg', 'sync', 'ui', 'art', 'artidx'].map(k => store.get(k)));
   if (records) S.records = records;
   if (snapshot) S.snapshot = snapshot;
   if (assets) S.assets = assets;
   if (cfg) S.cfg = Object.assign(S.cfg, cfg);
   if (sync) S.sync = Object.assign(S.sync, sync, {busy: false});
   if (u) Object.assign(ui, u);
+  if (ui.tab === 'inbox') ui.tab = 'today';
+  if (artm) S.art = artm;
+  if (artidx) S.artidx = artidx;
+  await loadArt().catch(() => {});
   if (!configured() && !u) ui.tab = 'sync';
   render(true); pill();
   syncNow(false);

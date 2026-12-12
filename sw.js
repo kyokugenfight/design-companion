@@ -1,7 +1,7 @@
 // Design Companion service worker: keeps the app shell on the phone so it
 // opens with no signal. Game data and your records live in IndexedDB,
 // not here; GitHub API calls always go to the network.
-const VERSION = '1.0.0';
+const VERSION = '1.1.0';
 const CACHE = 'dc-shell-' + VERSION;
 const SHELL = ['./', './index.html', './app.js', './manifest.webmanifest',
   './icons/icon-192.png', './icons/icon-512.png', './icons/maskable-192.png', './icons/maskable-512.png',
